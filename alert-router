@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Classify ntfy alerts and route them to phone topics or local state."""
+
+import argparse
+import base64
+from collections import OrderedDict
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shlex
+import signal
+import sys
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+AUTH_FILE = Path("/etc/alert-router.env")
+STATE_DIR = Path("/var/lib/alert-router")
+RULES_FILE = Path(__file__).resolve().with_name("alert-rules.conf")
+TOPIC_NAME = re.compile(r"[-_A-Za-z0-9]+")
+CATEGORIES = ("urgent", "daytime", "report", "drop")
+COUNTERS = tuple(f"{name}_count" for name in CATEGORIES) + (
+    "flap_suppressed", "repeat_suppressed",
+)
+STATUS = re.compile(r"^(.+?)\s+(?:is\s+)?(down|up)(?:\s+\[Uptime-Kuma\])?$", re.I)
+FLAP_SECONDS = 15 * 60
+REPEAT_SECONDS = 60 * 60
+
+
+def load_rules(path):
+    rules = []
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            category, pattern = line.split(None, 1)
+            if category not in CATEGORIES:
+                raise ValueError(f"unknown class {category}")
+            rules.append((category, re.compile(pattern, re.I)))
+        except (ValueError, re.error) as error:
+            raise ValueError(f"{path.name}:{number}: {error}") from error
+    return rules
+
+
+def classify(rules, title, body=""):
+    content = f"{title}\n{body}"
+    return next((category for category, rule in rules if rule.search(content)), "daytime")
+
+
+def load_auth(path):
+    try:
+        contents = path.read_text()
+    except OSError as error:
+        raise ValueError(f"cannot read authentication file {path}: {error.strerror}") from None
+    values = {}
+    for line in contents.splitlines():
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key not in {
+            "NTFY_USER", "NTFY_PASS", "NTFY_URL", "TZ",
+            "NTFY_SOURCE_TOPICS", "NTFY_DAYTIME_TOPIC", "NTFY_URGENT_TOPIC",
+        }:
+            continue
+        try:
+            fields = shlex.split(value, comments=True)
+        except ValueError:
+            raise ValueError(f"invalid {key} in {path}") from None
+        values[key] = " ".join(fields)
+    if not values.get("NTFY_USER") or not values.get("NTFY_PASS"):
+        raise ValueError(f"{path} must define NTFY_USER and NTFY_PASS")
+    return values
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Ntfy:
+    def __init__(self, url, user, password, source_topics, daytime_topic, urgent_topic):
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or (
+            parsed.username is not None or parsed.query or parsed.fragment
+        ):
+            raise ValueError("invalid NTFY_URL")
+        topics = (*source_topics, daytime_topic, urgent_topic)
+        if not all(TOPIC_NAME.fullmatch(topic) for topic in topics):
+            raise ValueError("invalid ntfy topic name")
+        if daytime_topic == urgent_topic or set(source_topics) & {daytime_topic, urgent_topic}:
+            raise ValueError("source and destination topics must be separate")
+        self.url = url.rstrip("/")
+        self.source_topics = ",".join(source_topics)
+        self.destinations = {"daytime": daytime_topic, "urgent": urgent_topic}
+        self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        self.opener = build_opener(NoRedirect())
+
+    def messages(self, since, poll=False):
+        params = {"since": since}
+        if poll:
+            params["poll"] = "1"
+        url = f"{self.url}/{self.source_topics}/json?{urlencode(params)}"
+        request = Request(url, headers={"Authorization": self.auth})
+        with self.opener.open(request, timeout=75) as response:
+            for line in response:
+                try:
+                    event = json.loads(line)
+                except (ValueError, UnicodeError):
+                    print("Ignoring invalid ntfy JSON", file=sys.stderr)
+                    continue
+                if isinstance(event, dict):
+                    yield event
+
+    def publish(self, category, alert):
+        payload = json.dumps({
+            "topic": self.destinations[category],
+            "title": alert["title"],
+            "message": alert["body"],
+            "priority": alert.get("priority", 3),
+            "tags": alert.get("tags", []),
+        }).encode()
+        request = Request(self.url + "/", data=payload, headers={
+            "Authorization": self.auth,
+            "Content-Type": "application/json",
+            "X-Router-Class": category,
+        })
+        with self.opener.open(request, timeout=15):
+            pass
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def replace_text(path, contents):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(contents)
+    temporary.replace(path)
+
+
+def write_json(path, value):
+    replace_text(path, json.dumps(value) + "\n")
+
+
+def load_held(path):
+    try:
+        with path.open() as source:
+            return [json.loads(line) for line in source if line.strip()][-500:]
+    except FileNotFoundError:
+        return []
+
+
+def daytime(now):
+    return 5 <= now.hour < 21
+
+
+class Router:
+    def __init__(self, rules, client, directory):
+        self.rules = rules
+        self.client = client
+        self.directory = directory
+        directory.mkdir(parents=True, exist_ok=True)
+        self.cursor = read_json(directory / "last-id.json", {}).get("id")
+        self.seen = OrderedDict()
+        self.stats = read_json(directory / "stats.json", {"days": {}})
+        for name in COUNTERS:
+            self.stats.setdefault(name, 0)
+        self.held = load_held(directory / "held.jsonl")
+        self.pending = {}
+        self.sent_down = set()
+        self.repeats = {}
+        self.summary_retry = 0
+
+    def count(self, name, now):
+        daily = self.stats["days"].setdefault(now.date().isoformat(), dict.fromkeys(COUNTERS, 0))
+        self.stats[name] += 1
+        daily[name] += 1
+        if name == "drop_count" and self.stats[name] % 100 == 0:
+            print(f"Dropped {self.stats[name]} alerts", flush=True)
+
+    def save_stats(self, now):
+        self.stats["last_update"] = now.isoformat()
+        write_json(self.directory / "stats.json", self.stats)
+
+    def save_held(self, held):
+        replace_text(self.directory / "held.jsonl", "".join(json.dumps(alert) + "\n" for alert in held))
+        self.held = held
+
+    def route(self, alert, now, tick):
+        category = alert["category"]
+        signature = hashlib.sha256(json.dumps([alert["title"], category]).encode()).digest()
+        if tick - self.repeats.get(signature, float("-inf")) < REPEAT_SECONDS:
+            self.count("repeat_suppressed", now)
+            return False
+        if category == "urgent":
+            self.client.publish(category, alert)
+            print(f"urgent | {alert['title']}", flush=True)
+        elif category == "daytime":
+            if daytime(now):
+                self.client.publish(category, alert)
+            else:
+                self.save_held((self.held + [alert])[-500:])
+        elif category == "report":
+            fields = ("timestamp", "title", "body", "category", "tags")
+            with (self.directory / "report.jsonl").open("a") as output:
+                output.write(json.dumps({key: alert[key] for key in fields}) + "\n")
+        self.repeats[signature] = tick
+        self.count(f"{category}_count", now)
+        return category != "drop"
+
+    def release_downs(self, now, tick):
+        for host, (deadline, alert) in list(self.pending.items()):
+            if tick >= deadline:
+                if self.route(alert, now, tick):
+                    self.sent_down.add(host)
+                del self.pending[host]
+
+    def maintain(self, now, tick):
+        self.repeats = {
+            signature: timestamp for signature, timestamp in self.repeats.items()
+            if tick - timestamp < REPEAT_SECONDS
+        }
+        if self.held and daytime(now) and tick >= self.summary_retry:
+            count = len(self.held)
+            titles = [alert["title"] for alert in self.held[:15]]
+            if count > 15:
+                titles.append(f"+{count - 15} more")
+            try:
+                self.client.publish("daytime", {
+                    "title": f"Overnight: {count} alerts held", "body": "\n".join(titles),
+                })
+            except OSError as error:
+                self.summary_retry = tick + 60
+                print(f"Morning summary retry pending ({type(error).__name__})", file=sys.stderr)
+            else:
+                self.save_held([])
+        self.release_downs(now, tick)
+        self.save_stats(now)
+
+    def process(self, event, now, tick):
+        message_id = event.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            return False
+        if message_id == self.cursor or message_id in self.seen:
+            return False
+        title = event.get("title") or ""
+        body = event.get("message") or ""
+        timestamp = event.get("time")
+        if not isinstance(timestamp, (int, float)):
+            timestamp = now.timestamp()
+        alert = {
+            "timestamp": timestamp,
+            "title": title,
+            "body": body,
+            "tags": event.get("tags") or [],
+            "priority": event.get("priority", 3),
+            "category": classify(self.rules, title, body),
+        }
+        status = STATUS.fullmatch(title.strip())
+        self.release_downs(now, tick)
+        if alert["category"] == "drop" or not status:
+            self.route(alert, now, tick)
+        else:
+            host, direction = (value.casefold() for value in status.groups())
+            if direction == "down":
+                if host in self.pending and self.pending[host][1]["title"] == title:
+                    self.count("repeat_suppressed", now)
+                else:
+                    self.pending.setdefault(host, (tick + FLAP_SECONDS, alert))
+            elif host in self.pending:
+                down_alert = self.pending[host][1]
+                elapsed = alert["timestamp"] - down_alert["timestamp"]
+                if elapsed >= FLAP_SECONDS and self.route(down_alert, now, tick):
+                    self.sent_down.add(host)
+                del self.pending[host]
+                if host not in self.sent_down and elapsed < FLAP_SECONDS:
+                    self.count("flap_suppressed", now)
+                elif host in self.sent_down:
+                    self.route(alert, now, tick)
+                    self.sent_down.discard(host)
+            elif host in self.sent_down:
+                self.route(alert, now, tick)
+                self.sent_down.discard(host)
+            else:
+                self.count("drop_count", now)
+        self.save_stats(now)
+        write_json(self.directory / "last-id.json", {"id": message_id})
+        self.cursor = message_id
+        self.seen[message_id] = None
+        if len(self.seen) > 4096:
+            self.seen.popitem(last=False)
+        return True
+
+
+def read_stream(client, since, inbox, stop):
+    try:
+        for event in client.messages(since):
+            if stop.is_set():
+                break
+            if event.get("event") == "message":
+                inbox.put(event)
+    except (OSError, ValueError) as error:
+        print(f"ntfy stream disconnected ({type(error).__name__})", file=sys.stderr, flush=True)
+    finally:
+        inbox.put(None)
+
+
+def run(router, stop, maximum):
+    next_maintenance = time.monotonic()
+    retry_at = next_maintenance
+    backoff = 5
+    processed = 0
+    inbox = None
+    event = None
+    try:
+        while not stop.is_set():
+            tick = time.monotonic()
+            now = datetime.now().astimezone()
+            if tick >= next_maintenance:
+                next_maintenance = tick + 60
+                try:
+                    router.maintain(now, tick)
+                except OSError as error:
+                    print(f"Maintenance retry pending ({type(error).__name__})", file=sys.stderr)
+            if inbox is None and tick >= retry_at:
+                inbox = queue.Queue(maxsize=256)
+                threading.Thread(target=read_stream, daemon=True, args=(
+                    router.client, router.cursor or "1m", inbox, stop,
+                )).start()
+            if inbox is None:
+                stop.wait(min(1, max(0, retry_at - tick)))
+                continue
+            if event is None:
+                try:
+                    event = inbox.get(timeout=1)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    inbox = None
+                    retry_at = time.monotonic() + backoff
+                    backoff = min(backoff * 2, 300)
+                    continue
+            backoff = 5
+            try:
+                processed += router.process(event, datetime.now().astimezone(), time.monotonic())
+            except OSError as error:
+                print(f"Alert retry pending ({type(error).__name__})", file=sys.stderr)
+                stop.wait(5)
+                continue
+            event = None
+            if maximum is not None and processed >= maximum:
+                break
+    finally:
+        stop.set()
+        router.save_stats(datetime.now().astimezone())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", type=Path, metavar="FILE")
+    mode.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--rules", type=Path, default=RULES_FILE, metavar="FILE")
+    parser.add_argument("--config", type=Path, default=AUTH_FILE, metavar="FILE")
+    parser.add_argument("--max-messages", type=int)
+    args = parser.parse_args()
+    if args.max_messages is not None and args.max_messages < 1:
+        parser.error("--max-messages must be positive")
+    try:
+        rules = load_rules(args.rules)
+        if args.test is not None:
+            for title in args.test.read_text().splitlines():
+                print(f"{classify(rules, title)} | {title}")
+            return 0
+        auth = load_auth(args.config)
+        if auth.get("TZ"):
+            os.environ["TZ"] = auth["TZ"]
+            time.tzset()
+        url = os.environ.get("NTFY_URL") or auth.get("NTFY_URL")
+        if not url:
+            raise ValueError(f"{args.config} must define NTFY_URL")
+        client = Ntfy(
+            url, auth["NTFY_USER"], auth["NTFY_PASS"],
+            [topic.strip() for topic in auth.get("NTFY_SOURCE_TOPICS", "homelab").split(",")],
+            auth.get("NTFY_DAYTIME_TOPIC", "phone"),
+            auth.get("NTFY_URGENT_TOPIC", "phone-urgent"),
+        )
+        if args.dry_run:
+            count = 0
+            for event in client.messages("24h", poll=True):
+                if event.get("event") == "message":
+                    title = event.get("title") or ""
+                    print(f"{classify(rules, title, event.get('message') or '')} | {title}")
+                    count += 1
+                    if count == args.max_messages:
+                        break
+        else:
+            stop = threading.Event()
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(signum, lambda *_: stop.set())
+            run(Router(rules, client, STATE_DIR), stop, args.max_messages)
+    except OSError as error:
+        print(f"alert-router: {type(error).__name__}: {error.strerror or 'operation failed'}",
+              file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(f"alert-router: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+alert-router.env
+alert-rules.conf
+*.bak
+*.bak-*
+*.log
+*.codex
+__pycache__/
+*.py[cod]
+.venv/

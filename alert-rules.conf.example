@@ -1,0 +1,15 @@
+# Each active line is a category followed by a Python regular expression.
+# First match wins. Matching is case-insensitive across the title and message.
+# Put specific exceptions before broader rules. Unmatched alerts are daytime.
+
+# Discard test alerts and resolved notifications.
+drop    \btest notification\b
+drop    ^\s*RESOLVED\b
+
+# Keep planned UPS maintenance in daytime even when it mentions the UPS.
+daytime UPS battery needs replacing
+urgent  \b(?:power outage|UPS battery|backup failed|disk failing)\b
+urgent  \bcritical\b
+
+# Record routine summaries locally without sending a push notification.
+report  \b(?:storage usage report|backup completed|weekly summary)\b

@@ -1,0 +1,19 @@
+[Unit]
+Description=ntfy alert router
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=alert-router
+Group=alert-router
+WorkingDirectory=/opt/alert-router
+StateDirectory=alert-router
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/alert-router/alert-router
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
